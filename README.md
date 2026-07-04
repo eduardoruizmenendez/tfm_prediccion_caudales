@@ -50,3 +50,4 @@ El código del nodo periférico se estructura bajo el principio de segmentación
 ### Inferencia en el Borde (Edge AI)
 * **Tiempo de inferencia local (Random Forest):** < 1 ms (ejecución multidimensional paralela).
 * **Disponibilidad operativa ante aislamiento de red:** 100% autónomo mediante WebSockets y alertas GPIO locales directas.
+<img width="1725" height="1160" alt="image" src="https://github.com/user-attachments/assets/324586c7-b53b-4ee0-8d6a-fba6a2a8c4df" />
