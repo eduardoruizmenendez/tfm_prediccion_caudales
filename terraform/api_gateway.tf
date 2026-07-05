@@ -103,5 +103,6 @@ resource "aws_lambda_permission" "authorizer_apigw" {
 
 output "predict_endpoint" {
   description = "URL del endpoint de inferencia (POST /predict, cabecera x-api-key)"
-  value       = "${aws_apigatewayv2_stage.default.invoke_url}/predict"
+  # invoke_url del stage $default termina en "/"; se recorta para no duplicar la barra.
+  value = "${trimsuffix(aws_apigatewayv2_stage.default.invoke_url, "/")}/predict"
 }
