@@ -121,9 +121,9 @@ if __name__ == "__main__":
     if 'dis24' in df.columns:
         df.rename(columns={'dis24': 'caudal_m3s'}, inplace=True)
 
-    # Definimos dinámicamente cuál es nuestra variable predictiva real de control (Target base)
-    # Si tenemos el nivel del río real, el XGBoost se enfocará en predecir 'nivel_m'
-    col_target_base = 'nivel_m' if 'nivel_m' in df.columns and df['nivel_m'].notna().sum() > 0 else 'caudal_m3s'
+    # Variable objetivo = CAUDAL (caudal_m3s). El Urumea dispone de caudal real aforado,
+    # que se prioriza como target del modelo de predicción de caudal.
+    col_target_base = 'caudal_m3s' if 'caudal_m3s' in df.columns and df['caudal_m3s'].notna().sum() > 0 else 'nivel_m'
     print(f"   🎯 Variable base seleccionada para ventanas predictivas: '{col_target_base}'")
 
     # Tratamiento controlado de nulos en la señal base

@@ -39,14 +39,18 @@ if not os.path.exists(ruta_dataset):
 df_raw = pd.read_csv(ruta_dataset)
 df_raw['fecha_hora'] = pd.to_datetime(df_raw['fecha_hora'])
 
-# Purgamos las primeras filas que contienen NaN provocados por los lags hidrológicos
-df = df_raw.dropna(subset=[c for c in df_raw.columns if 'TARGET' not in c and c != 'caudal_m3s']).reset_index(drop=True)
+# Purgamos las primeras filas que contienen NaN provocados por los lags hidrológicos.
+# La variable objetivo es el caudal, por lo que 'nivel_m' queda fuera del dropna
+# (puede estar ausente o incompleto y no forma parte de las features).
+df = df_raw.dropna(subset=[c for c in df_raw.columns if 'TARGET' not in c and c != 'nivel_m']).reset_index(drop=True)
 
 # Definimos los horizontes temporales exigidos por el TFM
 horizontes_targets = ['TARGET_t+1', 'TARGET_t+4', 'TARGET_t+8', 'TARGET_t+12', 'TARGET_t+24']
 
-# Identificamos y purgamos de las variables predictoras todo lo que huela a futuro o targets
-columnas_excluir = horizontes_targets + [c for c in df.columns if 'fc_tp' in c] + ['fecha_hora', 'caudal_m3s']
+# Identificamos y purgamos de las variables predictoras todo lo que huela a futuro o targets.
+# La variable objetivo es el caudal (caudal_m3s), por lo que este SÍ es una feature (caudal
+# actual) y se excluye 'nivel_m', que ya no interviene en el modelo de caudal.
+columnas_excluir = horizontes_targets + [c for c in df.columns if 'fc_tp' in c] + ['fecha_hora', 'nivel_m']
 features = [c for c in df.columns if c not in columnas_excluir]
 
 print(f"📊 Variables predictoras limpias ({len(features)}): {features}")
