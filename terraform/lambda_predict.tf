@@ -30,8 +30,8 @@ resource "aws_lambda_function" "predict" {
   # la Lambda en el siguiente apply.
   image_uri = "${aws_ecr_repository.predict.repository_url}@${data.aws_ecr_image.predict_latest.id}"
 
-  timeout     = 60
-  memory_size = 2048
+  timeout     = 120  # margen para el arranque en frío (carga de TensorFlow + modelos)
+  memory_size = 3008 # más memoria = más CPU = arranque más rápido
 
   environment {
     variables = {
@@ -41,12 +41,8 @@ resource "aws_lambda_function" "predict" {
   }
 }
 
-# NOTA V1: Lambda Function URL no se crea en eu-south-2 por un bug
-# conocido en regiones recientes ("Unable to determine service/
-# operation name to be authorized"). Para V1 la inferencia se invoca
-# directamente con `aws lambda invoke`, lo cual es además más
-# profesional que un endpoint HTTPS abierto.
-#
-# En V2, exponer públicamente vía API Gateway HTTP API (tier gratuito
-# 1M req/mes durante 12 meses) o esperar a que AWS habilite Function
-# URLs en eu-south-2.
+# El endpoint HTTP de inferencia se expone mediante API Gateway HTTP API
+# (ver api_gateway.tf): POST /predict, protegido por un Lambda authorizer
+# que valida la cabecera x-api-key. El nodo de campo (Raspberry Pi) envía
+# su caudal medido y recibe la predicción de caudal multi-horizonte.
+# La invocación directa (aws lambda invoke) sigue disponible para la web local.

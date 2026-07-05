@@ -36,6 +36,7 @@ resource "aws_iam_role_policy" "scheduler_invoke_lambdas" {
         aws_lambda_function.aemet_actual.arn,
         aws_lambda_function.hidro_actual.arn,
         aws_lambda_function.dataset.arn,
+        aws_lambda_function.predict.arn,
       ]
     }]
   })
@@ -106,5 +107,30 @@ resource "aws_scheduler_schedule" "dataset_daily" {
   target {
     arn      = aws_lambda_function.dataset.arn
     role_arn = aws_iam_role.scheduler_invoke.arn
+  }
+}
+
+# ---------------------------------------------------------------------
+# Warm-up de la Lambda de inferencia (cada 5 min)
+#
+# Mantiene el contenedor caliente con los modelos cargados, de modo que
+# las peticiones del nodo de campo no sufran el arranque en frío (carga
+# de TensorFlow + 10 modelos), que superaría el timeout de API Gateway.
+# El evento {"warmup": true} hace que la Lambda cargue y retorne sin
+# inferir ni persistir.
+# ---------------------------------------------------------------------
+resource "aws_scheduler_schedule" "predict_warmup" {
+  name        = "${local.project}-predict-warmup"
+  description = "Mantiene caliente la Lambda de inferencia (evita cold start en el endpoint)"
+
+  flexible_time_window { mode = "OFF" }
+
+  schedule_expression          = "rate(5 minutes)"
+  schedule_expression_timezone = "UTC"
+
+  target {
+    arn      = aws_lambda_function.predict.arn
+    role_arn = aws_iam_role.scheduler_invoke.arn
+    input    = jsonencode({ warmup = true })
   }
 }

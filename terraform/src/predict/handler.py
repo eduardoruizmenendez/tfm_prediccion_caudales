@@ -1,14 +1,21 @@
-"""Lambda de inferencia en tiempo real.
+"""Lambda de inferencia en tiempo real (predicción de CAUDAL del río).
 
-Adaptación literal de pipeline_prediccion.py de Eduardo, con las siguientes
-adaptaciones mínimas para Lambda:
-  - Modelos y scaler se cargan desde S3 (models/{cuenca}/current/) en lugar
-    de disco local.
-  - nivel_actual se lee del último CSV en bronze/hidro/{cuenca}/ (S3).
-  - t2m_t0 se lee del último CSV en bronze/aemet_actual/{cuenca}/ (S3).
-  - Lags hidrológicos se leen del log de predicciones en S3.
-  - El log de predicciones se persiste en S3 (gold/{cuenca}/predicciones_log.csv).
-  - hacer_peticion_robusta copiada inline desde utils_adquisicion_datos.py.
+Adaptación de pipeline_prediccion.py de Eduardo al entorno serverless:
+  - Modelos y escalador se cargan desde S3 (models/{cuenca}/current/).
+  - El caudal actual (caudal_m3s) llega en la petición del nodo de campo (POST)
+    o, en su defecto, se lee del último CSV en bronze/hidro/{cuenca}/ (S3).
+  - t2m se lee del último CSV en bronze/aemet_actual/{cuenca}/.
+  - La precipitación y sus acumulados se obtienen de Open-Meteo (previsión).
+  - Los lags de caudal se reconstruyen del log en gold/{cuenca}/predicciones_log.csv.
+
+Doble modo de invocación:
+  - HTTP (API Gateway): el evento trae "body" (string JSON). Se responde con
+    {statusCode, headers, body} para el nodo de campo (Raspberry Pi).
+  - Directo (aws lambda invoke / web local): el evento es el propio diccionario
+    de parámetros y se devuelve un diccionario.
+
+Bucle de retroalimentación: cada inferencia persiste en S3 la entrada del sensor
+y las predicciones emitidas (silver/inferencias/...), base del reentrenamiento.
 
 Variables de entorno:
   BUCKET_NAME  — bucket del Data Lake
@@ -23,7 +30,6 @@ import joblib
 import numpy as np
 import pandas as pd
 import requests
-import tempfile
 import tensorflow as tf
 from datetime import datetime
 
@@ -37,6 +43,7 @@ CUENCA = os.environ.get("CUENCA", "urumea")
 OPENMETEO_LAT = 43.15
 OPENMETEO_LON = -1.90
 AEMET_T2M_FALLBACK = 14.5  # config_adquisicion_datos.py línea 40
+CAUDAL_FALLBACK = 12.0     # caudal basal de contingencia (m3/s) si no hay dato
 
 HORIZONTES_ABREVIADOS = ["t+1", "t+4", "t+8", "t+12", "t+24"]
 MODELS_PREFIX = f"models/{CUENCA}/current"
@@ -66,6 +73,25 @@ def hacer_peticion_robusta(url, headers=None, params=None, max_reintentos=3, tim
 # ========================================================================
 
 
+def _parse_event(event):
+    """Devuelve (params, es_http). Soporta API Gateway (body JSON) e invocación directa."""
+    if isinstance(event, dict) and "body" in event:
+        raw = event.get("body") or "{}"
+        try:
+            return (json.loads(raw) if isinstance(raw, str) else raw) or {}, True
+        except Exception:
+            return {}, True
+    return (event or {}), False
+
+
+def _http_response(status, payload):
+    return {
+        "statusCode": status,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps(payload, ensure_ascii=False),
+    }
+
+
 def _s3_read_latest_csv(prefix):
     """Devuelve el DataFrame del CSV más reciente bajo un prefijo S3."""
     resp = S3.list_objects_v2(Bucket=BUCKET, Prefix=prefix)
@@ -84,7 +110,7 @@ def _cargar_artefactos():
     """Descarga scaler, modelos XGB y BiLSTM desde S3 a /tmp y los carga en memoria."""
     global _scaler, _dict_modelos_xgb, _dict_modelos_bilstm
 
-    print("📦 [1/6 - PRECARGA] Cargando estimadores y escalador en memoria RAM...")
+    print("📦 [PRECARGA] Cargando estimadores y escalador en memoria RAM...")
 
     scaler_key = f"{MODELS_PREFIX}/scaler_{CUENCA}.pkl"
     local_scaler = "/tmp/scaler.pkl"
@@ -115,176 +141,184 @@ def _cargar_artefactos():
             print(f"   ⚠️ No se pudo cargar BiLSTM {h}: {e}")
             _dict_modelos_bilstm[h] = None
 
-    print("   -> 🧠 Estructuras de grafos compiladas. Modelos residentes en RAM con éxito.")
+    print("   -> 🧠 Modelos residentes en RAM con éxito.")
 
 
 def lambda_handler(event, context):
     global _scaler, _dict_modelos_xgb, _dict_modelos_bilstm
 
+    params, es_http = _parse_event(event)
     fecha_actual = datetime.utcnow()
     fecha_str = fecha_actual.strftime("%Y-%m-%d %H:%M:%S")
 
-    # === LITERAL pipeline_prediccion.py::PRECARGA ===
-    if _scaler is None:
-        _cargar_artefactos()
+    # Parámetros admitidos en la petición. El nodo de campo envía caudal_actual;
+    # se acepta nivel_actual por compatibilidad con la web local previa.
+    override = {}
+    for k in ("caudal_actual", "nivel_actual", "tp", "t2m", "p_acum_12h", "p_acum_24h"):
+        if params.get(k) is not None:
+            try:
+                override[k] = float(params[k])
+            except (TypeError, ValueError):
+                pass
+    if "nivel_actual" in override and "caudal_actual" not in override:
+        override["caudal_actual"] = override["nivel_actual"]
 
-    # =========================================================================
-    # [2/6 - INGESTA] nivel_actual desde último CSV de hidro en S3
-    # Equivalente a obtener_argumentos_cuenca_y_nivel() en Eduardo
-    # =========================================================================
-    print("\n📡 [2/6 - INGESTA] Consultando datos actuales desde S3 y APIs...")
+    # Ping de calentamiento: carga los modelos en el contenedor y retorna sin
+    # inferir ni persistir. Un EventBridge periódico lo usa para evitar que el
+    # arranque en frío (carga de TensorFlow + modelos) supere el timeout de API Gateway.
+    if params.get("warmup"):
+        if _scaler is None:
+            _cargar_artefactos()
+        resp = {"warm": True}
+        return _http_response(200, resp) if es_http else resp
 
-    nivel_actual = 0.5  # fallback basal si no hay dato
-    df_hidro = _s3_read_latest_csv(f"bronze/hidro/{CUENCA}/")
-    if df_hidro is not None and not df_hidro.empty:
-        col_nivel = "nivel_m" if "nivel_m" in df_hidro.columns else "caudal_m3s"
-        nivel_actual = float(df_hidro[col_nivel].iloc[-1])
-        print(f"   -> 🌊 nivel_actual desde S3: {nivel_actual}")
-    else:
-        print(f"   -> ⚠️ Sin dato hidro en S3. Usando fallback {nivel_actual}")
-
-    # === LITERAL pipeline_prediccion.py líneas 65-86: Open-Meteo ===
-    tp_t0, p_acum_12h, p_acum_24h = 0.0, 0.0, 0.0
-    t2m_t0 = AEMET_T2M_FALLBACK
-
-    url_openmeteo = (
-        f"https://api.open-meteo.com/v1/forecast"
-        f"?latitude={OPENMETEO_LAT}&longitude={OPENMETEO_LON}"
-        f"&hourly=precipitation&forecast_days=1"
-    )
-    response_om = hacer_peticion_robusta(url_openmeteo, timeout=10)
-
-    if response_om is not None:
-        try:
-            datos_om = response_om.json()
-            tp_t0 = float(datos_om["hourly"]["precipitation"][0])
-            p_acum_12h = float(np.sum(datos_om["hourly"]["precipitation"][:12]))
-            p_acum_24h = float(np.sum(datos_om["hourly"]["precipitation"][:24]))
-            print(f"   -> 🌦️  Open-Meteo consultado con éxito. tp: {tp_t0} mm | p_acum_24h: {p_acum_24h} mm")
-        except Exception as e:
-            print(f"   -> ⚠️ Error al deserializar JSON de Open-Meteo ({e}). Aplicando Fallback (0.0 mm).")
-    else:
-        print("   -> ⚠️ API Open-Meteo caída tras reintentos. Aplicando contingencia basal (0.0 mm).")
-
-    # t2m desde último CSV de AEMET en S3 (fallback 14.5)
-    df_aemet = _s3_read_latest_csv(f"bronze/aemet_actual/{CUENCA}/")
-    if df_aemet is not None and not df_aemet.empty and "ta" in df_aemet.columns:
-        ta_val = df_aemet["ta"].iloc[-1]
-        if pd.notna(ta_val):
-            t2m_t0 = float(ta_val)
-    print(f"   -> 🌡️  t2m actual: {t2m_t0} °C")
-
-    # =========================================================================
-    # [3/6 - HISTÓRICO] Lags hidrológicos desde log de predicciones en S3
-    # === LITERAL pipeline_prediccion.py líneas 94-111 ===
-    # =========================================================================
-    print("\n📂 [3/6 - HISTÓRICO] Recuperando registros hidrológicos de control...")
-
-    lag_1h = lag_4h = lag_8h = lag_12h = lag_24h = nivel_actual
-    df_historico_log = None
     try:
-        body = S3.get_object(Bucket=BUCKET, Key=LOG_KEY)["Body"].read()
-        df_historico_log = pd.read_csv(io.BytesIO(body))
-        n_registros = len(df_historico_log)
+        if _scaler is None:
+            _cargar_artefactos()
 
-        if n_registros >= 1:
-            lag_1h = float(df_historico_log["nivel_sensor_t0"].iloc[-1])
-        lag_4h = float(df_historico_log["nivel_sensor_t0"].iloc[-4]) if n_registros >= 4 else nivel_actual
-        lag_8h = float(df_historico_log["nivel_sensor_t0"].iloc[-8]) if n_registros >= 8 else nivel_actual
-        lag_12h = float(df_historico_log["nivel_sensor_t0"].iloc[-12]) if n_registros >= 12 else nivel_actual
-        lag_24h = float(df_historico_log["nivel_sensor_t0"].iloc[-24]) if n_registros >= 24 else nivel_actual
+        # ---------------------------------------------------------------------
+        # [INGESTA] Caudal actual: de la petición o del último CSV de hidro en S3
+        # ---------------------------------------------------------------------
+        print("\n📡 [INGESTA] Consultando datos actuales...")
+        caudal_actual = override.get("caudal_actual", CAUDAL_FALLBACK)
+        if "caudal_actual" not in override:
+            df_hidro = _s3_read_latest_csv(f"bronze/hidro/{CUENCA}/")
+            if df_hidro is not None and not df_hidro.empty:
+                col = "caudal_m3s" if "caudal_m3s" in df_hidro.columns else "nivel_m"
+                caudal_actual = float(df_hidro[col].iloc[-1])
+                print(f"   -> 🌊 caudal_actual desde S3: {caudal_actual}")
+            else:
+                print(f"   -> ⚠️ Sin dato hidro en S3. Fallback {caudal_actual}")
 
-        print(f"   -> ✅ Histórico leído ({n_registros} muestras). Lags calculados dinámicamente.")
+        # Precipitación y acumulados: previsión de Open-Meteo (salvo override)
+        tp_t0 = override.get("tp", 0.0)
+        p_acum_12h = override.get("p_acum_12h", 0.0)
+        p_acum_24h = override.get("p_acum_24h", 0.0)
+        t2m_t0 = override.get("t2m", AEMET_T2M_FALLBACK)
+
+        if not all(k in override for k in ("tp", "p_acum_12h", "p_acum_24h")):
+            url_om = (
+                f"https://api.open-meteo.com/v1/forecast"
+                f"?latitude={OPENMETEO_LAT}&longitude={OPENMETEO_LON}"
+                f"&hourly=precipitation&forecast_days=1"
+            )
+            resp_om = hacer_peticion_robusta(url_om, timeout=10)
+            if resp_om is not None:
+                try:
+                    datos_om = resp_om.json()
+                    if "tp" not in override:
+                        tp_t0 = float(datos_om["hourly"]["precipitation"][0])
+                    if "p_acum_12h" not in override:
+                        p_acum_12h = float(np.sum(datos_om["hourly"]["precipitation"][:12]))
+                    if "p_acum_24h" not in override:
+                        p_acum_24h = float(np.sum(datos_om["hourly"]["precipitation"][:24]))
+                    print(f"   -> 🌦️  Open-Meteo. tp={tp_t0} mm | p_acum_24h={p_acum_24h} mm")
+                except Exception as e:
+                    print(f"   -> ⚠️ Error Open-Meteo ({e}). Fallback 0.0 mm.")
+            else:
+                print("   -> ⚠️ Open-Meteo caída. Fallback 0.0 mm.")
+
+        df_aemet = _s3_read_latest_csv(f"bronze/aemet_actual/{CUENCA}/")
+        if df_aemet is not None and not df_aemet.empty and "ta" in df_aemet.columns:
+            ta_val = df_aemet["ta"].iloc[-1]
+            if pd.notna(ta_val):
+                t2m_t0 = float(ta_val)
+        print(f"   -> 🌡️  t2m actual: {t2m_t0} °C")
+
+        # ---------------------------------------------------------------------
+        # [HISTÓRICO] Lags de caudal desde el log de predicciones en S3
+        # ---------------------------------------------------------------------
+        lag_1h = lag_4h = lag_8h = lag_12h = lag_24h = caudal_actual
+        df_log = None
+        try:
+            body = S3.get_object(Bucket=BUCKET, Key=LOG_KEY)["Body"].read()
+            df_log = pd.read_csv(io.BytesIO(body))
+            col_lag = "caudal_sensor_t0" if "caudal_sensor_t0" in df_log.columns else "nivel_sensor_t0"
+            n = len(df_log)
+            if n >= 1:
+                lag_1h = float(df_log[col_lag].iloc[-1])
+            lag_4h = float(df_log[col_lag].iloc[-4]) if n >= 4 else caudal_actual
+            lag_8h = float(df_log[col_lag].iloc[-8]) if n >= 8 else caudal_actual
+            lag_12h = float(df_log[col_lag].iloc[-12]) if n >= 12 else caudal_actual
+            lag_24h = float(df_log[col_lag].iloc[-24]) if n >= 24 else caudal_actual
+            print(f"   -> ✅ Histórico leído ({n} muestras). Lags de caudal calculados.")
+        except Exception as e:
+            print(f"   -> ℹ️ Sin log previo ({e}). Lags igualados al caudal actual.")
+
+        mes_actual = fecha_actual.month
+        sen_mes = float(np.sin(2 * np.pi * mes_actual / 12))
+        cos_mes = float(np.cos(2 * np.pi * mes_actual / 12))
+
+        # ---------------------------------------------------------------------
+        # [PREPROCESAMIENTO] Vector de 13 características + StandardScaler
+        # ---------------------------------------------------------------------
+        vector_raw = np.array([[
+            tp_t0, t2m_t0, caudal_actual, p_acum_12h, p_acum_24h,
+            lag_1h, lag_4h, lag_8h, lag_12h, lag_24h,
+            mes_actual, sen_mes, cos_mes,
+        ]])
+        vector_scaled = _scaler.transform(vector_raw)
+
+        # ---------------------------------------------------------------------
+        # [INFERENCIA] Ensemble multi-horizonte XGBoost + BiLSTM (50/50)
+        # ---------------------------------------------------------------------
+        registro = {"fecha_ejecucion": fecha_str, "caudal_sensor_t0": caudal_actual}
+        predicciones = {}
+        for h in HORIZONTES_ABREVIADOS:
+            m_xgb = _dict_modelos_xgb[h]
+            pred_xgb = float(m_xgb.predict(vector_scaled)[0]) if m_xgb is not None else caudal_actual
+            m_bilstm = _dict_modelos_bilstm[h]
+            if m_bilstm is not None:
+                v3d = np.reshape(vector_scaled, (vector_scaled.shape[0], 1, vector_scaled.shape[1]))
+                pred_bilstm = float(m_bilstm.predict(v3d, verbose=0).flatten()[0])
+            else:
+                pred_bilstm = caudal_actual
+            # El caudal es una magnitud física no negativa: se recorta a 0
+            pred_xgb = max(0.0, pred_xgb)
+            pred_bilstm = max(0.0, pred_bilstm)
+            tribunal = (0.50 * pred_xgb) + (0.50 * pred_bilstm)
+            registro[f"pred_xgb_{h}"] = pred_xgb
+            registro[f"pred_bilstm_{h}"] = pred_bilstm
+            registro[f"pred_tribunal_{h}"] = tribunal
+            predicciones[h] = {"xgb": pred_xgb, "bilstm": pred_bilstm, "tribunal": tribunal}
+
+        # ---------------------------------------------------------------------
+        # [PERSISTENCIA] Log de lags (CSV) + bucle de retroalimentación (JSON)
+        # ---------------------------------------------------------------------
+        df_fila = pd.DataFrame([registro])
+        df_final = pd.concat([df_log, df_fila], ignore_index=True) if df_log is not None else df_fila
+        S3.put_object(Bucket=BUCKET, Key=LOG_KEY,
+                      Body=df_final.to_csv(index=False).encode("utf-8"), ContentType="text/csv")
+
+        # Registro inmutable para el reentrenamiento: entrada del sensor + predicción
+        feedback = {
+            "timestamp": fecha_str,
+            "cuenca": CUENCA,
+            "entrada": {
+                "caudal_actual": caudal_actual, "tp": tp_t0, "t2m": t2m_t0,
+                "p_acum_12h": p_acum_12h, "p_acum_24h": p_acum_24h,
+            },
+            "predicciones_caudal": {h: predicciones[h]["tribunal"] for h in HORIZONTES_ABREVIADOS},
+        }
+        fb_key = (f"silver/inferencias/{CUENCA}/{fecha_actual:%Y/%m/%d}/"
+                  f"{fecha_actual:%Y%m%dT%H%M%S}.json")
+        S3.put_object(Bucket=BUCKET, Key=fb_key,
+                      Body=json.dumps(feedback, ensure_ascii=False).encode("utf-8"),
+                      ContentType="application/json")
+
+        resultado = {
+            "cuenca": CUENCA,
+            "fecha_ejecucion": fecha_str,
+            "caudal_sensor_t0": caudal_actual,
+            "unidad": "m3/s",
+            "predicciones": predicciones,
+        }
+        print("🏆 Inferencia de caudal completada:",
+              {h: round(predicciones[h]["tribunal"], 3) for h in HORIZONTES_ABREVIADOS})
+        return _http_response(200, resultado) if es_http else resultado
+
     except Exception as e:
-        print(f"   -> ℹ️ Sin log previo o error ({e}). Inicializando primer ciclo basal.")
-
-    # === LITERAL pipeline_prediccion.py líneas 113-115 ===
-    mes_actual = fecha_actual.month
-    sen_mes = float(np.sin(2 * np.pi * mes_actual / 12))
-    cos_mes = float(np.cos(2 * np.pi * mes_actual / 12))
-
-    # =========================================================================
-    # [4/6 - PREPROCESAMIENTO] Vector de 13 características + StandardScaler
-    # === LITERAL pipeline_prediccion.py líneas 122-128 ===
-    # =========================================================================
-    print("\n🛠️  [4/6 - PREPROCESAMIENTO] Transformando vector mediante StandardScaler...")
-
-    vector_raw = np.array([[
-        tp_t0, t2m_t0, nivel_actual, p_acum_12h, p_acum_24h,
-        lag_1h, lag_4h, lag_8h, lag_12h, lag_24h,
-        mes_actual, sen_mes, cos_mes
-    ]])
-
-    vector_scaled = _scaler.transform(vector_raw)
-    print("   -> 📏 Vector de 13 características escalado con alineación matemática perfecta.")
-
-    # =========================================================================
-    # [5/6 - INFERENCIA] Bucle multi-horizonte XGB + BiLSTM 50/50
-    # === LITERAL pipeline_prediccion.py líneas 135-162 ===
-    # =========================================================================
-    print("\n🧠 [5/6 - INFERENCIA] Evaluando el vector sobre las instancias residentes...")
-
-    registro_prediccion = {
-        "fecha_ejecucion": fecha_str,
-        "nivel_sensor_t0": nivel_actual,
-    }
-
-    for h in HORIZONTES_ABREVIADOS:
-        print(f"   🚀 Procesando horizonte: {h} vista...")
-
-        model_xgb = _dict_modelos_xgb[h]
-        if model_xgb is not None:
-            pred_xgb = float(model_xgb.predict(vector_scaled)[0])
-            print(f"      🌲 [Juez XGBoost]: {pred_xgb:.4f} m")
-        else:
-            pred_xgb = nivel_actual
-
-        model_bilstm = _dict_modelos_bilstm[h]
-        if model_bilstm is not None:
-            vector_3d = np.reshape(vector_scaled, (vector_scaled.shape[0], 1, vector_scaled.shape[1]))
-            pred_bilstm = float(model_bilstm.predict(vector_3d, verbose=0).flatten()[0])
-            print(f"      🧠 [Juez BiLSTM]:  {pred_bilstm:.4f} m")
-        else:
-            pred_bilstm = nivel_actual
-
-        registro_prediccion[f"pred_xgb_{h}"] = pred_xgb
-        registro_prediccion[f"pred_bilstm_{h}"] = pred_bilstm
-        registro_prediccion[f"pred_tribunal_{h}"] = (0.50 * pred_xgb) + (0.50 * pred_bilstm)
-
-    # =========================================================================
-    # [6/6 - PERSISTENCIA] Log histórico en S3
-    # === LITERAL pipeline_prediccion.py líneas 168-176 ===
-    # =========================================================================
-    print("\n💾 [6/6 - PERSISTENCIA] Guardando resultados en el Data Lake...")
-
-    df_nueva_fila = pd.DataFrame([registro_prediccion])
-
-    if df_historico_log is not None:
-        df_final_log = pd.concat([df_historico_log, df_nueva_fila], ignore_index=True)
-    else:
-        df_final_log = df_nueva_fila
-
-    csv_bytes = df_final_log.to_csv(index=False).encode("utf-8")
-    S3.put_object(Bucket=BUCKET, Key=LOG_KEY, Body=csv_bytes, ContentType="text/csv")
-
-    print("\n" + "=" * 70)
-    print("🏆 INFORME DE INFERENCIA EN PRODUCCIÓN COMPLETADO")
-    print("=" * 70)
-    for h in HORIZONTES_ABREVIADOS:
-        val = registro_prediccion[f"pred_tribunal_{h}"]
-        print(f"  📈 Horizonte [{h} horas vista] --> Predicción unificada: {val:.4f} metros")
-
-    return {
-        "statusCode": 200,
-        "cuenca": CUENCA,
-        "fecha_ejecucion": fecha_str,
-        "nivel_sensor_t0": nivel_actual,
-        "predicciones": {
-            h: {
-                "xgb": registro_prediccion[f"pred_xgb_{h}"],
-                "bilstm": registro_prediccion[f"pred_bilstm_{h}"],
-                "tribunal": registro_prediccion[f"pred_tribunal_{h}"],
-            }
-            for h in HORIZONTES_ABREVIADOS
-        },
-    }
+        print(f"❌ Error en la inferencia: {e}")
+        if es_http:
+            return _http_response(500, {"error": str(e)})
+        raise
