@@ -26,6 +26,8 @@ resource "aws_s3_object" "hidro_historico_code" {
 resource "aws_lambda_function" "hidro_historico" {
   function_name    = "${local.project}-hidro-historico"
   description      = "One-shot: descarga XMLs anuales Urumea (2020→hoy) de Open Data Euskadi — sin JWT"
+
+  tracing_config { mode = "Active" }
   role             = aws_iam_role.lambda_exec.arn
   s3_bucket        = aws_s3_object.hidro_historico_code.bucket
   s3_key           = aws_s3_object.hidro_historico_code.key
@@ -75,6 +77,8 @@ data "aws_ecr_image" "copernicus_latest" {
 resource "aws_lambda_function" "copernicus" {
   function_name = "${local.project}-copernicus"
   description   = "One-shot por mes: descarga ERA5-Land de Copernicus y sube a bronze/era5/"
+
+  tracing_config { mode = "Active" }
   role          = aws_iam_role.lambda_exec.arn
   package_type  = "Image"
 

@@ -22,6 +22,8 @@ data "aws_ecr_image" "predict_latest" {
 resource "aws_lambda_function" "predict" {
   function_name = "${local.project}-predict"
   description   = "Inferencia XGBoost base (V1) sobre los últimos datos del Data Lake"
+
+  tracing_config { mode = "Active" }
   role          = aws_iam_role.lambda_exec.arn
   package_type  = "Image"
 

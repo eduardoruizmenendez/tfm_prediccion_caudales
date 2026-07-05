@@ -17,6 +17,8 @@ resource "aws_s3_object" "dataset_code" {
 resource "aws_lambda_function" "dataset" {
   function_name    = "${local.project}-dataset"
   description      = "Generación diaria de la matriz de características desde bronze hacia gold"
+
+  tracing_config { mode = "Active" }
   role             = aws_iam_role.lambda_exec.arn
   s3_bucket        = aws_s3_object.dataset_code.bucket
   s3_key           = aws_s3_object.dataset_code.key

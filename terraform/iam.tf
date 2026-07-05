@@ -21,6 +21,13 @@ resource "aws_iam_role_policy_attachment" "lambda_basic" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
+# Permite a las Lambdas enviar segmentos de traza a AWS X-Ray (trazado
+# distribuido de las invocaciones), habilitado mediante tracing_config.
+resource "aws_iam_role_policy_attachment" "lambda_xray" {
+  role       = aws_iam_role.lambda_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess"
+}
+
 resource "aws_iam_role_policy" "lambda_s3_access" {
   name = "data-lake-rw"
   role = aws_iam_role.lambda_exec.id

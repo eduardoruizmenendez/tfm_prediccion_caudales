@@ -32,6 +32,8 @@ data "archive_file" "authorizer" {
 resource "aws_lambda_function" "authorizer" {
   function_name    = "${local.project}-authorizer"
   description      = "Valida el header x-api-key del endpoint de inferencia contra SSM"
+
+  tracing_config { mode = "Active" }
   role             = aws_iam_role.lambda_exec.arn
   handler          = "handler.lambda_handler"
   runtime          = "python3.11"

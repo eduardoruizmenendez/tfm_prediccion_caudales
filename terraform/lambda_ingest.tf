@@ -30,6 +30,8 @@ resource "aws_s3_object" "openmeteo_code" {
 resource "aws_lambda_function" "openmeteo" {
   function_name    = "${local.project}-openmeteo"
   description      = "Ingesta horaria de pronóstico Open-Meteo para la cuenca del Urumea"
+
+  tracing_config { mode = "Active" }
   role             = aws_iam_role.lambda_exec.arn
   s3_bucket        = aws_s3_object.openmeteo_code.bucket
   s3_key           = aws_s3_object.openmeteo_code.key
@@ -66,6 +68,8 @@ resource "aws_s3_object" "aemet_actual_code" {
 resource "aws_lambda_function" "aemet_actual" {
   function_name    = "${local.project}-aemet-actual"
   description      = "Ingesta horaria AEMET (estación 1024E Igueldo, cuenca Urumea — tal cual config_adquisicion_datos)"
+
+  tracing_config { mode = "Active" }
   role             = aws_iam_role.lambda_exec.arn
   s3_bucket        = aws_s3_object.aemet_actual_code.bucket
   s3_key           = aws_s3_object.aemet_actual_code.key
@@ -108,6 +112,8 @@ resource "aws_s3_object" "hidro_actual_code" {
 resource "aws_lambda_function" "hidro_actual" {
   function_name    = "${local.project}-hidro-actual"
   description      = "Ingesta horaria Euskalmet (Ereñozu C0F0, cuenca Urumea — caudal flow_1)"
+
+  tracing_config { mode = "Active" }
   role             = aws_iam_role.lambda_exec.arn
   s3_bucket        = aws_s3_object.hidro_actual_code.bucket
   s3_key           = aws_s3_object.hidro_actual_code.key
